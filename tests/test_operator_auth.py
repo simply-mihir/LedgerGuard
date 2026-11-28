@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import time
 from uuid import uuid4
 
 import psycopg
@@ -16,6 +15,7 @@ from ledgerguard.auth.service import (
     AuthenticationError,
     authenticate_operator,
     create_operator_account,
+    database_epoch,
     enroll_totp,
 )
 from ledgerguard.auth.totp import generate_totp_secret, get_totp_code, verify_totp_step
@@ -58,10 +58,10 @@ def mfa_operator():
     )
     op = create_operator_account(req)
     secret, _, _ = enroll_totp(op.operator_id)
-    from ledgerguard.auth.service import confirm_totp_enrollment
-
     # Confirm enrollment using code from past step so next step is fresh
-    past_t = int(time.time()) - 30
+    from ledgerguard.auth.service import confirm_totp_enrollment, database_epoch
+
+    past_t = database_epoch() - 30
     code = get_totp_code(secret, t=past_t)
     confirm_totp_enrollment(op.operator_id, code)
     return {"operator": op, "password": pwd, "secret": secret}
@@ -395,7 +395,7 @@ def test_totp_mfa_full_lifecycle_and_replay_rejection(mfa_operator):
     assert bad_verify.status_code == 401
 
     # Step 3: Valid 6-digit TOTP code succeeds and sets session
-    valid_code = get_totp_code(secret)
+    valid_code = get_totp_code(secret, t=database_epoch())
     good_verify = client.post(
         "/v1/auth/mfa/verify",
         json={"temp_token": temp_token, "code": valid_code},
@@ -439,7 +439,7 @@ def test_totp_enrollment_expiry(test_operator):
             )
         conn.commit()
 
-    code = get_totp_code(secret)
+    code = get_totp_code(secret, t=database_epoch())
     from ledgerguard.auth.service import AuthenticationError
     with pytest.raises(AuthenticationError) as exc_info:
         confirm_totp_enrollment(op.operator_id, code)

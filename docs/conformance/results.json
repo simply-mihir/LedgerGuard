@@ -1,0 +1,58 @@
+{
+  "source": {
+    "git_sha": "529ae71fe37d732c920115babe359b72ea07a28d",
+    "git_tree": "f10c0acba3e81e51ab855a18849ef26a169ef8f9",
+    "working_tree_clean": true
+  },
+  "transfers_checked": 251,
+  "accepted": 251,
+  "rejected": [],
+  "unique_shapes": [
+    {
+      "final_state": "SETTLED",
+      "events": [
+        "PHASE_PREPARE_STARTED",
+        "DECISION_MADE:COMMIT",
+        "DECISION_COMMITTED",
+        "SOURCE_CONFIRMED",
+        "DESTINATION_CONFIRMED",
+        "TRANSFER_SETTLED"
+      ],
+      "count": 240
+    },
+    {
+      "final_state": "CANCELLED",
+      "events": [
+        "PHASE_PREPARE_STARTED",
+        "DECISION_MADE:CANCEL",
+        "DESTINATION_PREPARE_REJECTED"
+      ],
+      "count": 6
+    },
+    {
+      "final_state": "CANCELLED",
+      "events": [
+        "PHASE_PREPARE_STARTED",
+        "DECISION_MADE:CANCEL",
+        "SOURCE_PREPARE_REJECTED"
+      ],
+      "count": 4
+    },
+    {
+      "final_state": "SETTLED",
+      "events": [
+        "PHASE_PREPARE_STARTED",
+        "DECISION_MADE:COMMIT",
+        "SOURCE_CONFIRMED",
+        "DESTINATION_CONFIRMED",
+        "TRANSFER_SETTLED"
+      ],
+      "count": 1
+    }
+  ],
+  "single_edit_mutants": 260,
+  "mutants_accepted_benign_marker_or_prefix": 59,
+  "mutants_accepted_unexpected": 0,
+  "tlc_cross_checked": null,
+  "tlc_agreement": null
+}

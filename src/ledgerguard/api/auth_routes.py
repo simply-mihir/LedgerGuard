@@ -13,6 +13,8 @@ from ledgerguard.auth.models import (
     OperatorLoginRequest,
     OperatorLoginResponse,
     OperatorMfaConfirmRequest,
+    OperatorMfaResyncRequest,
+    OperatorMfaResyncResponse,
     OperatorMfaVerifyRequest,
     OperatorPublicInfo,
     OperatorSessionResponse,
@@ -23,6 +25,7 @@ from ledgerguard.auth.service import (
     confirm_totp_enrollment,
     enroll_totp,
     get_session_created_at,
+    resync_totp_offset,
     revoke_session,
     validate_session,
     verify_mfa_login,
@@ -154,6 +157,23 @@ def mfa_verify(
 
     _set_session_cookie(response, raw_session_token, request=request)
     return login_resp
+
+
+@auth_router.post(
+    "/mfa/resync",
+    response_model=OperatorMfaResyncResponse,
+    summary="Resynchronise a drifted authenticator clock",
+)
+def mfa_resync(req: OperatorMfaResyncRequest, request: Request) -> OperatorMfaResyncResponse:
+    """Record the authenticator's clock offset from two consecutive codes (password step already passed)."""
+    try:
+        offset = resync_totp_offset(
+            req.temp_token, req.code1, req.code2,
+            ip_address=request.client.host if request.client else None,
+        )
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=exc.message) from exc
+    return OperatorMfaResyncResponse(status="RESYNCED", offset_steps=offset, offset_seconds=offset * 30)
 
 
 @auth_router.get(

@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import secrets
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -23,6 +23,7 @@ from ledgerguard.auth.password import (
 )
 from ledgerguard.auth.totp import (
     generate_totp_secret,
+    get_totp_code,
     get_totp_uri,
     verify_totp_step,
 )
@@ -47,9 +48,34 @@ def _hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("ascii")).hexdigest()
 
 
-def _generate_mfa_temp_token(operator_id: UUID, ttl_seconds: int = 300) -> str:
-    """Generate a tamper-evident short-lived token for MFA completion."""
-    expires_at = int(time.time()) + ttl_seconds
+TOTP_STEP_SECONDS = 30
+MAX_TOTP_STEP_OFFSET = 20  # +-10 minutes
+
+
+def _to_device_step(server_step: int | None, offset: int) -> int | None:
+    """last_totp_step is stored in server time; verification compares in the device's shifted time."""
+    return None if server_step is None else server_step + offset
+
+
+def _db_epoch(cur: Any) -> int:
+    """Seconds since the epoch according to the database clock (the one clock every instance shares)."""
+    cur.execute("SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::bigint AS e")
+    row = cur.fetchone()
+    return int(row["e"] if isinstance(row, dict) else row[0])
+
+
+def database_epoch() -> int:
+    """Current database-clock epoch seconds (floored). TOTP steps are judged against this clock, so
+    anything that mints a code for the server to verify should read the same one."""
+    with get_db_connection(_get_coord_db_url()) as conn, conn.cursor(row_factory=dict_row) as cur:
+        return _db_epoch(cur)
+
+
+def _generate_mfa_temp_token(operator_id: UUID, now_epoch: int, ttl_seconds: int = 300) -> str:
+    """Generate a tamper-evident short-lived token for MFA completion.
+
+    ``now_epoch`` is the database clock, so the expiry means the same thing on every API instance."""
+    expires_at = now_epoch + ttl_seconds
     payload = f"{operator_id}:{expires_at}"
     signature = hmac.new(
         settings.internal_service_secret.encode("utf-8"),
@@ -60,8 +86,8 @@ def _generate_mfa_temp_token(operator_id: UUID, ttl_seconds: int = 300) -> str:
     return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
 
 
-def _verify_mfa_temp_token(token: str) -> UUID | None:
-    """Verify and unpack a short-lived MFA temporary token."""
+def _verify_mfa_temp_token(token: str, now_epoch: int) -> UUID | None:
+    """Verify and unpack a short-lived MFA temporary token against the database clock."""
     try:
         decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
         parts = decoded.split(":")
@@ -76,7 +102,7 @@ def _verify_mfa_temp_token(token: str) -> UUID | None:
         ).hexdigest()
         if not secrets.compare_digest(expected_sig, signature):
             return None
-        if int(time.time()) > int(expires_at_str):
+        if now_epoch > int(expires_at_str):
             return None
         return UUID(op_id_str)
     except Exception:
@@ -174,7 +200,8 @@ def authenticate_operator(
             cur.execute(
                 """
                 SELECT operator_id, username, email, password_hash,
-                       totp_secret, totp_enabled, role, failed_attempts, locked_until
+                       totp_secret, totp_enabled, role, failed_attempts, locked_until,
+                       COALESCE(locked_until > NOW(), FALSE) AS is_locked
                 FROM operators
                 WHERE LOWER(username) = %s OR LOWER(email) = %s
                 """,
@@ -183,7 +210,7 @@ def authenticate_operator(
             operator = cur.fetchone()
 
             # Account temporary lockout check (e.g. from MFA lockouts or admin suspension)
-            if operator and operator["locked_until"] and operator["locked_until"] > datetime.now(UTC):
+            if operator and operator["is_locked"]:
                 dummy_verify_password(password)
                 _record_login_attempt(cur, clean_identifier, ip_address, success=False, attempt_type="PASSWORD")
                 conn.commit()
@@ -232,7 +259,7 @@ def authenticate_operator(
 
             # 4. Handle MFA if enabled
             if operator["totp_enabled"]:
-                temp_token = _generate_mfa_temp_token(operator["operator_id"])
+                temp_token = _generate_mfa_temp_token(operator["operator_id"], _db_epoch(cur))
                 conn.commit()
                 return (
                     OperatorLoginResponse(
@@ -277,19 +304,21 @@ def verify_mfa_login(
     old_raw_token: str | None = None,
 ) -> tuple[OperatorLoginResponse, str, str]:
     """Verify MFA token and TOTP code with replay protection, then rotate session."""
-    operator_id = _verify_mfa_temp_token(temp_token)
-    if not operator_id:
-        raise AuthenticationError("Verification session has expired or is invalid. Please log in again.")
-
     with get_db_connection(_get_coord_db_url()) as conn:
         cur: Any
         with conn.cursor(row_factory=dict_row) as cur:
+            db_now = _db_epoch(cur)
+            operator_id = _verify_mfa_temp_token(temp_token, db_now)
+            if not operator_id:
+                raise AuthenticationError("Verification session has expired or is invalid. Please log in again.")
             cur.execute(
                 """
                 SELECT operator_id, username, email, totp_secret, totp_enabled, role,
-                       last_totp_step, mfa_failed_attempts, mfa_locked_until
+                       last_totp_step, totp_step_offset, mfa_failed_attempts, mfa_locked_until,
+                       COALESCE(mfa_locked_until > NOW(), FALSE) AS mfa_is_locked
                 FROM operators
                 WHERE operator_id = %s
+                FOR UPDATE
                 """,
                 (operator_id,),
             )
@@ -298,14 +327,17 @@ def verify_mfa_login(
                 raise AuthenticationError("Multi-factor authentication is not configured for this account.")
 
             # Check MFA lockout
-            now = datetime.now(UTC)
-            if op["mfa_locked_until"] and op["mfa_locked_until"] > now:
+            # Row is locked FOR UPDATE above: concurrent submissions of one code serialise here, so the
+            # second sees the first's last_totp_step and is rejected as a replay. Lockout is judged on
+            # the database clock (the same one that set mfa_locked_until).
+            if op["mfa_is_locked"]:
                 raise AuthenticationError("MFA verification temporarily restricted due to repeated failures.")
 
             valid, matched_step = verify_totp_step(
                 op["totp_secret"],
                 code,
-                last_accepted_step=op["last_totp_step"],
+                last_accepted_step=_to_device_step(op["last_totp_step"], op["totp_step_offset"]),
+                t=db_now + op["totp_step_offset"] * TOTP_STEP_SECONDS,
             )
 
             if not valid:
@@ -331,7 +363,7 @@ def verify_mfa_login(
                 SET last_totp_step = %s, mfa_failed_attempts = 0, mfa_locked_until = NULL, updated_at = NOW()
                 WHERE operator_id = %s
                 """,
-                (matched_step, op["operator_id"]),
+                (None if matched_step is None else matched_step - op["totp_step_offset"], op["operator_id"]),
             )
 
             # Revoke previous session if present (session rotation)
@@ -369,6 +401,22 @@ def verify_mfa_login(
             )
 
 
+def session_auth_age_seconds(raw_token: str) -> int:
+    """Seconds since the session was established (server-side; never client-supplied)."""
+    if not raw_token:
+        return 10**9
+    with get_db_connection(_get_coord_db_url()) as conn:
+        cur: Any
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                "SELECT EXTRACT(EPOCH FROM (NOW() - created_at)) AS age FROM operator_sessions "
+                "WHERE session_token_hash = %s",
+                (_hash_token(raw_token),),
+            )
+            row = cur.fetchone()
+    return int(row["age"]) if row and row["age"] is not None else 10**9
+
+
 def validate_session(raw_token: str) -> tuple[OperatorPublicInfo | None, str | None]:
     """Validate active session cookie against stored SHA-256 hash.
 
@@ -385,6 +433,8 @@ def validate_session(raw_token: str) -> tuple[OperatorPublicInfo | None, str | N
             cur.execute(
                 """
                 SELECT s.session_token_hash, s.csrf_token, s.expires_at, s.idle_expires_at, s.last_seen_at,
+                       (s.expires_at <= NOW() OR s.idle_expires_at <= NOW()) AS is_expired,
+                       EXTRACT(EPOCH FROM (NOW() - s.last_seen_at)) AS seconds_since_seen,
                        o.operator_id, o.username, o.email, o.role, o.totp_enabled
                 FROM operator_sessions s
                 JOIN operators o ON s.operator_id = o.operator_id
@@ -396,15 +446,14 @@ def validate_session(raw_token: str) -> tuple[OperatorPublicInfo | None, str | N
             if not row:
                 return None, None
 
-            now = datetime.now(UTC)
-            # Absolute or idle expiration check
-            if row["expires_at"] <= now or row["idle_expires_at"] <= now:
+            # Absolute or idle expiration, judged on the database clock (the one that stamped the session)
+            if row["is_expired"]:
                 cur.execute("DELETE FROM operator_sessions WHERE session_token_hash = %s", (token_hash,))
                 conn.commit()
                 return None, None
 
             # Touch idle_expires_at and last_seen_at if more than 60s since last touch
-            if (now - row["last_seen_at"]).total_seconds() > 60:
+            if float(row["seconds_since_seen"]) > 60:
                 cur.execute(
                     """
                     UPDATE operator_sessions
@@ -539,8 +588,10 @@ def enroll_totp(
                 raise AuthenticationError("Operator account not found.")
 
             if op["totp_enabled"] and current_session_created_at is not None:
-                now = datetime.now(UTC)
-                if (now - current_session_created_at).total_seconds() > 300:
+                too_old = cur.execute(
+                    "SELECT NOW() - %s > INTERVAL '300 seconds' AS too_old", (current_session_created_at,)
+                ).fetchone()["too_old"]
+                if too_old:
                     raise AuthenticationError(
                         "Resetting MFA requires recent authentication. Please re-authenticate."
                     )
@@ -565,6 +616,105 @@ def enroll_totp(
             return secret, uri, grouped_key
 
 
+def resync_totp_offset(temp_token: str, code1: str, code2: str, ip_address: str | None = None) -> int:
+    """Learn a drifted authenticator clock from two consecutive codes; returns the offset in steps.
+
+    Gated by the password step (the MFA temp token) and by possession of the secret: two consecutive
+    6-digit codes matching within +-20 steps of the database clock (1 in 10^12 by chance per candidate).
+    Failures count toward the same MFA lockout as a bad code. Replay protection is preserved in server
+    time: the newer code's step, shifted back by the offset, must exceed ``last_totp_step``. No session
+    is created; the caller then logs in normally with a fresh code."""
+    with get_db_connection(_get_coord_db_url()) as conn:
+        cur: Any
+        with conn.cursor(row_factory=dict_row) as cur:
+            db_now = _db_epoch(cur)
+            operator_id = _verify_mfa_temp_token(temp_token, db_now)
+            if not operator_id:
+                raise AuthenticationError("Verification session has expired or is invalid. Please log in again.")
+            cur.execute(
+                """
+                SELECT operator_id, username, totp_secret, totp_enabled, last_totp_step,
+                       COALESCE(mfa_locked_until > NOW(), FALSE) AS mfa_is_locked
+                FROM operators WHERE operator_id = %s FOR UPDATE
+                """,
+                (operator_id,),
+            )
+            op = cur.fetchone()
+            if not op or not op["totp_enabled"] or not op["totp_secret"]:
+                raise AuthenticationError("Multi-factor authentication is not configured for this account.")
+            if op["mfa_is_locked"]:
+                raise AuthenticationError("MFA verification temporarily restricted due to repeated failures.")
+
+            found = _find_consecutive_codes(op["totp_secret"], code1.strip(), code2.strip(), db_now,
+                                            op["last_totp_step"])
+            if found is None:
+                _record_login_attempt(cur, op["username"], ip_address, success=False, attempt_type="MFA")
+                cur.execute(
+                    """
+                    UPDATE operators
+                    SET mfa_failed_attempts = mfa_failed_attempts + 1,
+                        mfa_locked_until = CASE WHEN mfa_failed_attempts + 1 >= 5 THEN NOW() + INTERVAL '15 minutes' ELSE NULL END,
+                        updated_at = NOW()
+                    WHERE operator_id = %s
+                    """,
+                    (op["operator_id"],),
+                )
+                conn.commit()
+                raise AuthenticationError("The codes do not match this authenticator. Check both codes and try again.")
+
+            offset, server_step = found
+            _record_login_attempt(cur, op["username"], ip_address, success=True, attempt_type="MFA")
+            cur.execute(
+                """
+                UPDATE operators
+                SET totp_step_offset = %s, last_totp_step = %s, mfa_failed_attempts = 0,
+                    mfa_locked_until = NULL, updated_at = NOW()
+                WHERE operator_id = %s
+                """,
+                (offset, server_step, op["operator_id"]),
+            )
+            conn.commit()
+            return offset
+
+
+def _find_consecutive_codes(secret: str, code1: str, code2: str, db_now: int,
+                            last_server_step: int | None) -> tuple[int, int] | None:
+    """Smallest-|offset| match where code2 is the device's current step and code1 the one before it.
+
+    Assuming "current" can be wrong by one step if the user was slow; the normal +-1 verification window
+    absorbs that, and the worst case is one retry."""
+    if not (len(code1) == len(code2) == 6 and code1.isdigit() and code2.isdigit()):
+        return None
+    base = db_now // TOTP_STEP_SECONDS
+    for magnitude in range(MAX_TOTP_STEP_OFFSET + 1):
+        for offset in ({0} if magnitude == 0 else {magnitude, -magnitude}):
+            p = base + offset - 1
+            if not (
+                secrets.compare_digest(get_totp_code(secret, t=p * TOTP_STEP_SECONDS), code1)
+                and secrets.compare_digest(get_totp_code(secret, t=(p + 1) * TOTP_STEP_SECONDS), code2)
+            ):
+                continue
+            server_step = p + 1 - offset
+            if last_server_step is not None and server_step <= last_server_step:
+                return None  # a replay of already-accepted codes
+            return offset, server_step
+    return None
+    base = db_now // TOTP_STEP_SECONDS
+    for magnitude in range(MAX_TOTP_STEP_OFFSET + 1):
+        for offset in ({0} if magnitude == 0 else {magnitude, -magnitude}):
+            for p in range(base + offset - 2, base + offset + 1):
+                if not (
+                    secrets.compare_digest(get_totp_code(secret, t=p * TOTP_STEP_SECONDS), code1)
+                    and secrets.compare_digest(get_totp_code(secret, t=(p + 1) * TOTP_STEP_SECONDS), code2)
+                ):
+                    continue
+                server_step = p + 1 - offset
+                if last_server_step is not None and server_step <= last_server_step:
+                    return None  # a replay of already-accepted codes
+                return offset, server_step
+    return None
+
+
 def confirm_totp_enrollment(operator_id: UUID, code: str) -> bool:
     """Verify code against pending TOTP secret, reject replay, and activate MFA."""
     with get_db_connection(_get_coord_db_url()) as conn:
@@ -573,9 +723,12 @@ def confirm_totp_enrollment(operator_id: UUID, code: str) -> bool:
             cur.execute(
                 """
                 SELECT pending_totp_secret, pending_totp_expires_at, last_totp_step,
-                       mfa_failed_attempts, mfa_locked_until
+                       mfa_failed_attempts, mfa_locked_until,
+                       COALESCE(mfa_locked_until > NOW(), FALSE) AS mfa_is_locked,
+                       COALESCE(pending_totp_expires_at <= NOW(), TRUE) AS pending_expired
                 FROM operators
                 WHERE operator_id = %s
+                FOR UPDATE
                 """,
                 (operator_id,),
             )
@@ -583,11 +736,10 @@ def confirm_totp_enrollment(operator_id: UUID, code: str) -> bool:
             if not op or not op["pending_totp_secret"]:
                 raise AuthenticationError("No pending TOTP secret staged. Please initiate enrollment.")
 
-            now = datetime.now(UTC)
-            if op["mfa_locked_until"] and op["mfa_locked_until"] > now:
+            if op["mfa_is_locked"]:
                 raise AuthenticationError("MFA confirmation temporarily locked due to repeated failures.")
 
-            if not op["pending_totp_expires_at"] or op["pending_totp_expires_at"] <= now:
+            if op["pending_expired"]:
                 # Expired pending enrollment: clear staging
                 cur.execute(
                     """
@@ -604,6 +756,7 @@ def confirm_totp_enrollment(operator_id: UUID, code: str) -> bool:
                 op["pending_totp_secret"],
                 code,
                 last_accepted_step=op["last_totp_step"],
+                t=_db_epoch(cur),
             )
 
             if not valid:
@@ -630,6 +783,7 @@ def confirm_totp_enrollment(operator_id: UUID, code: str) -> bool:
                     pending_totp_secret = NULL,
                     pending_totp_expires_at = NULL,
                     totp_enabled = TRUE,
+                    totp_step_offset = 0,
                     last_totp_step = %s,
                     mfa_failed_attempts = 0,
                     mfa_locked_until = NULL,
@@ -658,18 +812,14 @@ def _create_session(
     raw_session_token = secrets.token_urlsafe(48)  # 384 bits of entropy
     token_hash = _hash_token(raw_session_token)
     csrf_token = secrets.token_urlsafe(32)
-    now = datetime.now(UTC)
-    expires_at = now + timedelta(hours=duration_hours)
-    idle_expires_at = now + timedelta(minutes=idle_minutes)
-
     cur.execute(
         """
         INSERT INTO operator_sessions (
             session_token_hash, operator_id, csrf_token, ip_address, user_agent, expires_at, idle_expires_at
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, NOW() + make_interval(hours => %s), NOW() + make_interval(mins => %s))
         """,
-        (token_hash, operator_id, csrf_token, ip_address, user_agent, expires_at, idle_expires_at),
+        (token_hash, operator_id, csrf_token, ip_address, user_agent, duration_hours, idle_minutes),
     )
     return raw_session_token, csrf_token
 
