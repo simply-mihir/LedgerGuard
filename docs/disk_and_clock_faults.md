@@ -33,7 +33,7 @@ immutability) stays a business error.
 | Hash-chain order and verification | `sequence_number` | Independent of wall time |
 | Outbox lease and retry delay | **was the app clock**, now database `NOW() + interval` | Fixed, see below |
 | Idempotency wait, rate limiter | monotonic | Immune to wall-clock steps |
-| MFA temp token, TOTP, approvals, lockouts, sessions | app wall clock | Not hardened, see limits |
+| MFA temp token expiry, TOTP step, approvals, lockouts, sessions | database clock | One clock for every API instance |
 | Reconciliation `run_at`, reports | app wall clock | Informational only |
 
 **Bug found and fixed.** The outbox claim stamped its lease with the worker's `datetime.now()` and
@@ -49,7 +49,12 @@ imports `datetime` or `time` again.
 * **WAL volume exhaustion** (`faults/wal_full.py`, `tests/test_wal_full.py`): `pg_wal` on a 48 MB tmpfs with
   archiving failing. Writes fail with SQLSTATE 53100 `could not write to file pg_wal/...`, classified as an
   infrastructure failure (HTTP 503), and the server then stops because PostgreSQL cannot continue without
-  WAL space. Restart recovery after exhaustion is *not* examined: a tmpfs is erased when the container stops.
+  WAL space.
+* **Restart recovery after WAL exhaustion** (`run_wal_restart_drill`): a supervisor loop restarts PostgreSQL
+  inside the same container, so the size-limited WAL tmpfs outlives the crash. Observed: the server PANICs, and
+  crash recovery does **not** complete while the volume is still full (it needs WAL space to finish). After
+  space is freed it restarts by itself; every acknowledged row is present, no batch is half applied, and writes
+  work again.
 * **Database-host clock steps**: `reconstruct_account_balance_as_of` now treats "as of T" as a *prefix* of the
   account's sequence (`history.reconstruction.select_as_of_prefix`); a backwards step can no longer yield a
   balance that never existed. The step itself cannot be injected into a container without moving the host's
@@ -57,15 +62,15 @@ imports `datetime` or `time` again.
 * **Application wall clocks**: sessions (creation, absolute and idle expiry), login and MFA lockouts,
   enrollment expiry and approval expiry are all measured by the database clock
   (`tests/test_auth_clock_skew.py`, `tests/test_clock_faults.py`: sessions stay valid with the process clock
-  set ten years either way). Two mechanisms are inherently wall-clock and are tested for tolerance instead:
-  TOTP codes (RFC 6238, fixed drift window) and the signed five-minute MFA temp token (tolerates two minutes
-  of skew, fails closed at an hour).
+  set ten years either way). TOTP and the signed MFA temp token used to depend on each API instance's own
+  clock. Both now take "now" from the database (`clock_timestamp()` read inside the verifying transaction), so
+  instances with different clocks agree; a test sets the process clock ten years ahead and completes a full MFA
+  login. The TOTP *algorithm* (RFC 6238, +-1 step) is unchanged; only the time source moved.
 
 ## Not covered
 
 * **fsync failure and torn writes** need block-layer fault injection (dm-flakey or similar), which a container
   cannot provide portably. PostgreSQL's own protection (full-page writes, page checksums, PANIC on fsync
   failure) is relied on; corruption *detection* is demonstrated in `docs/data_integrity.md`, fsync failure is not.
-* **Restart recovery after WAL exhaustion** (see above).
-* Separate API instances whose clocks differ still disagree about the TOTP window and the temp-token TTL by
-  that difference; every other expiry is database-measured.
+* **Authenticator-app clock**: a user's phone with a wrong clock still produces codes the server rejects. That
+  is inherent to TOTP and is not something the server can correct.

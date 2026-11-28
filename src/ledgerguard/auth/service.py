@@ -47,9 +47,18 @@ def _hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("ascii")).hexdigest()
 
 
-def _generate_mfa_temp_token(operator_id: UUID, ttl_seconds: int = 300) -> str:
-    """Generate a tamper-evident short-lived token for MFA completion."""
-    expires_at = int(time.time()) + ttl_seconds
+def _db_epoch(cur: Any) -> int:
+    """Seconds since the epoch according to the database clock (the one clock every instance shares)."""
+    cur.execute("SELECT EXTRACT(EPOCH FROM clock_timestamp())::bigint AS e")
+    row = cur.fetchone()
+    return int(row["e"] if isinstance(row, dict) else row[0])
+
+
+def _generate_mfa_temp_token(operator_id: UUID, now_epoch: int, ttl_seconds: int = 300) -> str:
+    """Generate a tamper-evident short-lived token for MFA completion.
+
+    ``now_epoch`` is the database clock, so the expiry means the same thing on every API instance."""
+    expires_at = now_epoch + ttl_seconds
     payload = f"{operator_id}:{expires_at}"
     signature = hmac.new(
         settings.internal_service_secret.encode("utf-8"),
@@ -60,8 +69,8 @@ def _generate_mfa_temp_token(operator_id: UUID, ttl_seconds: int = 300) -> str:
     return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
 
 
-def _verify_mfa_temp_token(token: str) -> UUID | None:
-    """Verify and unpack a short-lived MFA temporary token."""
+def _verify_mfa_temp_token(token: str, now_epoch: int) -> UUID | None:
+    """Verify and unpack a short-lived MFA temporary token against the database clock."""
     try:
         decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
         parts = decoded.split(":")
@@ -76,7 +85,7 @@ def _verify_mfa_temp_token(token: str) -> UUID | None:
         ).hexdigest()
         if not secrets.compare_digest(expected_sig, signature):
             return None
-        if int(time.time()) > int(expires_at_str):
+        if now_epoch > int(expires_at_str):
             return None
         return UUID(op_id_str)
     except Exception:
@@ -233,7 +242,7 @@ def authenticate_operator(
 
             # 4. Handle MFA if enabled
             if operator["totp_enabled"]:
-                temp_token = _generate_mfa_temp_token(operator["operator_id"])
+                temp_token = _generate_mfa_temp_token(operator["operator_id"], _db_epoch(cur))
                 conn.commit()
                 return (
                     OperatorLoginResponse(
@@ -278,13 +287,13 @@ def verify_mfa_login(
     old_raw_token: str | None = None,
 ) -> tuple[OperatorLoginResponse, str, str]:
     """Verify MFA token and TOTP code with replay protection, then rotate session."""
-    operator_id = _verify_mfa_temp_token(temp_token)
-    if not operator_id:
-        raise AuthenticationError("Verification session has expired or is invalid. Please log in again.")
-
     with get_db_connection(_get_coord_db_url()) as conn:
         cur: Any
         with conn.cursor(row_factory=dict_row) as cur:
+            db_now = _db_epoch(cur)
+            operator_id = _verify_mfa_temp_token(temp_token, db_now)
+            if not operator_id:
+                raise AuthenticationError("Verification session has expired or is invalid. Please log in again.")
             cur.execute(
                 """
                 SELECT operator_id, username, email, totp_secret, totp_enabled, role,
@@ -311,6 +320,7 @@ def verify_mfa_login(
                 op["totp_secret"],
                 code,
                 last_accepted_step=op["last_totp_step"],
+                t=db_now,
             )
 
             if not valid:
@@ -630,6 +640,7 @@ def confirm_totp_enrollment(operator_id: UUID, code: str) -> bool:
                 op["pending_totp_secret"],
                 code,
                 last_accepted_step=op["last_totp_step"],
+                t=_db_epoch(cur),
             )
 
             if not valid:

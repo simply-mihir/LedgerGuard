@@ -369,7 +369,7 @@ The test suite validates accounting correctness, concurrency safety, failure rec
 
 ### Recorded Repository Baseline (Verified November 2026)
 
-- **Pytest Suite:** 502 passing tests plus 2 opt-in container fault tests (`uv run pytest -ra -W error`)
+- **Pytest Suite:** 504 passing tests plus 2 opt-in container fault tests (`uv run pytest -ra -W error`)
 - **Linting:** Zero Ruff linter defects (`uv run ruff check .`)
 - **Type Checking:** Zero Mypy type violations across 76 source files (`uv run mypy src`)
 - **Frontend Unit Suite:** 48 passing tests across 19 suites (`npm test` in `apps/console`)
@@ -472,12 +472,12 @@ cd apps/console && npm run build && cd ../..
 | [`tests/test_integrity_constraints.py`](tests/test_integrity_constraints.py) | 5 | The databases themselves refuse malformed currencies, a refund total above the transfer amount and non-positive reversal amounts; constraints exist and are validated where data allowed. |
 | [`tests/test_cors.py`](tests/test_cors.py) | 6 | Preflight succeeds with credentials only for trusted origins; look-alike, `null` and scheme-mismatched origins get no allow-origin header; wildcard origins cannot be configured. |
 | [`tests/test_advisory_singleton.py`](tests/test_advisory_singleton.py) | 4 | Session advisory-lock singletons: one holder, independent names, released when the holder is killed, and a global recovery sweep yields to a running one. |
-| [`tests/test_auth_clock_skew.py`](tests/test_auth_clock_skew.py) | 3 | Sessions stay valid with the process clock ten years ahead or behind (expiry is database-measured); the signed MFA temp token tolerates two minutes of skew and fails closed at an hour. |
+| [`tests/test_auth_clock_skew.py`](tests/test_auth_clock_skew.py) | 4 | Sessions stay valid with the process clock ten years ahead or behind; the MFA temp token expires on a supplied database time; a full TOTP + MFA login succeeds with the process clock ten years ahead. |
 | [`tests/test_customer_accounts_endpoint.py`](tests/test_customer_accounts_endpoint.py) | 3 | `GET /v1/customers/{id}/accounts` reads through row-level security: each customer sees only their own accounts and balances, unknown customers see nothing, authentication required, and the query carries no customer filter of its own. |
 | [`tests/test_worker_daemon.py`](tests/test_worker_daemon.py) | 4 | The recovery worker sweeps on a timer, wakes on a committed outbox insert long before a 60 s poll, retries transient database failures but surfaces others, and forward-recovers a crashed cross-ledger transfer with exactly one debit. |
-| [`tests/test_wal_full.py`](tests/test_wal_full.py) | 1 | A full `pg_wal` volume fails writes with 53100, classified as infrastructure (503); the server stops and says why. |
+| [`tests/test_wal_full.py`](tests/test_wal_full.py) | 2 | A full `pg_wal` volume fails writes with 53100, classified as infrastructure (503); the server stops and says why. After restart, recovery waits for space, then every acknowledged row is present, no batch is half applied and writes resume. |
 | [`tests/test_tracing.py`](tests/test_tracing.py) | 2 | End-to-end OpenTelemetry tracing and sensitive-data redaction. |
-| **Total** | **504** | **100% passing** (2 container fault tests are opt-in) |
+| **Total** | **506** | **100% passing** (2 container fault tests are opt-in) |
 
 ---
 
