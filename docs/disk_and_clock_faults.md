@@ -72,5 +72,11 @@ imports `datetime` or `time` again.
 * **fsync failure and torn writes** need block-layer fault injection (dm-flakey or similar), which a container
   cannot provide portably. PostgreSQL's own protection (full-page writes, page checksums, PANIC on fsync
   failure) is relied on; corruption *detection* is demonstrated in `docs/data_integrity.md`, fsync failure is not.
-* **Authenticator-app clock**: a user's phone with a wrong clock still produces codes the server rejects. That
-  is inherent to TOTP and is not something the server can correct.
+* **Authenticator-app clock** (closed for drift up to +-10 minutes): the server cannot set a user's phone clock,
+  but it no longer has to widen the window for everyone. After the password step, `POST /v1/auth/mfa/resync`
+  takes two consecutive codes, finds the phone's offset (`operators.totp_step_offset`, `coordinator/015`,
+  bounded to +-20 steps) and stores it; verification then judges that operator's codes at the shifted time.
+  Replay protection stays in server time, failures count toward the normal five-strike MFA lockout, and
+  enrolling a new authenticator resets the offset. A phone more than ten minutes off must be re-enrolled
+  (`tests/test_totp_resync.py`). The offset is exact to within one 30 s step (a slow user can be off by one,
+  which the normal window absorbs). The console has no resync screen yet; the endpoint is API-only.

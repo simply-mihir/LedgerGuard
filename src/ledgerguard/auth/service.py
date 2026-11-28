@@ -23,6 +23,7 @@ from ledgerguard.auth.password import (
 )
 from ledgerguard.auth.totp import (
     generate_totp_secret,
+    get_totp_code,
     get_totp_uri,
     verify_totp_step,
 )
@@ -45,6 +46,15 @@ def _get_coord_db_url() -> str:
 def _hash_token(raw_token: str) -> str:
     """Compute SHA-256 one-way digest of a raw token for database storage."""
     return hashlib.sha256(raw_token.encode("ascii")).hexdigest()
+
+
+TOTP_STEP_SECONDS = 30
+MAX_TOTP_STEP_OFFSET = 20  # +-10 minutes
+
+
+def _to_device_step(server_step: int | None, offset: int) -> int | None:
+    """last_totp_step is stored in server time; verification compares in the device's shifted time."""
+    return None if server_step is None else server_step + offset
 
 
 def _db_epoch(cur: Any) -> int:
@@ -304,7 +314,7 @@ def verify_mfa_login(
             cur.execute(
                 """
                 SELECT operator_id, username, email, totp_secret, totp_enabled, role,
-                       last_totp_step, mfa_failed_attempts, mfa_locked_until,
+                       last_totp_step, totp_step_offset, mfa_failed_attempts, mfa_locked_until,
                        COALESCE(mfa_locked_until > NOW(), FALSE) AS mfa_is_locked
                 FROM operators
                 WHERE operator_id = %s
@@ -326,8 +336,8 @@ def verify_mfa_login(
             valid, matched_step = verify_totp_step(
                 op["totp_secret"],
                 code,
-                last_accepted_step=op["last_totp_step"],
-                t=db_now,
+                last_accepted_step=_to_device_step(op["last_totp_step"], op["totp_step_offset"]),
+                t=db_now + op["totp_step_offset"] * TOTP_STEP_SECONDS,
             )
 
             if not valid:
@@ -353,7 +363,7 @@ def verify_mfa_login(
                 SET last_totp_step = %s, mfa_failed_attempts = 0, mfa_locked_until = NULL, updated_at = NOW()
                 WHERE operator_id = %s
                 """,
-                (matched_step, op["operator_id"]),
+                (None if matched_step is None else matched_step - op["totp_step_offset"], op["operator_id"]),
             )
 
             # Revoke previous session if present (session rotation)
@@ -606,6 +616,105 @@ def enroll_totp(
             return secret, uri, grouped_key
 
 
+def resync_totp_offset(temp_token: str, code1: str, code2: str, ip_address: str | None = None) -> int:
+    """Learn a drifted authenticator clock from two consecutive codes; returns the offset in steps.
+
+    Gated by the password step (the MFA temp token) and by possession of the secret: two consecutive
+    6-digit codes matching within +-20 steps of the database clock (1 in 10^12 by chance per candidate).
+    Failures count toward the same MFA lockout as a bad code. Replay protection is preserved in server
+    time: the newer code's step, shifted back by the offset, must exceed ``last_totp_step``. No session
+    is created; the caller then logs in normally with a fresh code."""
+    with get_db_connection(_get_coord_db_url()) as conn:
+        cur: Any
+        with conn.cursor(row_factory=dict_row) as cur:
+            db_now = _db_epoch(cur)
+            operator_id = _verify_mfa_temp_token(temp_token, db_now)
+            if not operator_id:
+                raise AuthenticationError("Verification session has expired or is invalid. Please log in again.")
+            cur.execute(
+                """
+                SELECT operator_id, username, totp_secret, totp_enabled, last_totp_step,
+                       COALESCE(mfa_locked_until > NOW(), FALSE) AS mfa_is_locked
+                FROM operators WHERE operator_id = %s FOR UPDATE
+                """,
+                (operator_id,),
+            )
+            op = cur.fetchone()
+            if not op or not op["totp_enabled"] or not op["totp_secret"]:
+                raise AuthenticationError("Multi-factor authentication is not configured for this account.")
+            if op["mfa_is_locked"]:
+                raise AuthenticationError("MFA verification temporarily restricted due to repeated failures.")
+
+            found = _find_consecutive_codes(op["totp_secret"], code1.strip(), code2.strip(), db_now,
+                                            op["last_totp_step"])
+            if found is None:
+                _record_login_attempt(cur, op["username"], ip_address, success=False, attempt_type="MFA")
+                cur.execute(
+                    """
+                    UPDATE operators
+                    SET mfa_failed_attempts = mfa_failed_attempts + 1,
+                        mfa_locked_until = CASE WHEN mfa_failed_attempts + 1 >= 5 THEN NOW() + INTERVAL '15 minutes' ELSE NULL END,
+                        updated_at = NOW()
+                    WHERE operator_id = %s
+                    """,
+                    (op["operator_id"],),
+                )
+                conn.commit()
+                raise AuthenticationError("The codes do not match this authenticator. Check both codes and try again.")
+
+            offset, server_step = found
+            _record_login_attempt(cur, op["username"], ip_address, success=True, attempt_type="MFA")
+            cur.execute(
+                """
+                UPDATE operators
+                SET totp_step_offset = %s, last_totp_step = %s, mfa_failed_attempts = 0,
+                    mfa_locked_until = NULL, updated_at = NOW()
+                WHERE operator_id = %s
+                """,
+                (offset, server_step, op["operator_id"]),
+            )
+            conn.commit()
+            return offset
+
+
+def _find_consecutive_codes(secret: str, code1: str, code2: str, db_now: int,
+                            last_server_step: int | None) -> tuple[int, int] | None:
+    """Smallest-|offset| match where code2 is the device's current step and code1 the one before it.
+
+    Assuming "current" can be wrong by one step if the user was slow; the normal +-1 verification window
+    absorbs that, and the worst case is one retry."""
+    if not (len(code1) == len(code2) == 6 and code1.isdigit() and code2.isdigit()):
+        return None
+    base = db_now // TOTP_STEP_SECONDS
+    for magnitude in range(MAX_TOTP_STEP_OFFSET + 1):
+        for offset in ({0} if magnitude == 0 else {magnitude, -magnitude}):
+            p = base + offset - 1
+            if not (
+                secrets.compare_digest(get_totp_code(secret, t=p * TOTP_STEP_SECONDS), code1)
+                and secrets.compare_digest(get_totp_code(secret, t=(p + 1) * TOTP_STEP_SECONDS), code2)
+            ):
+                continue
+            server_step = p + 1 - offset
+            if last_server_step is not None and server_step <= last_server_step:
+                return None  # a replay of already-accepted codes
+            return offset, server_step
+    return None
+    base = db_now // TOTP_STEP_SECONDS
+    for magnitude in range(MAX_TOTP_STEP_OFFSET + 1):
+        for offset in ({0} if magnitude == 0 else {magnitude, -magnitude}):
+            for p in range(base + offset - 2, base + offset + 1):
+                if not (
+                    secrets.compare_digest(get_totp_code(secret, t=p * TOTP_STEP_SECONDS), code1)
+                    and secrets.compare_digest(get_totp_code(secret, t=(p + 1) * TOTP_STEP_SECONDS), code2)
+                ):
+                    continue
+                server_step = p + 1 - offset
+                if last_server_step is not None and server_step <= last_server_step:
+                    return None  # a replay of already-accepted codes
+                return offset, server_step
+    return None
+
+
 def confirm_totp_enrollment(operator_id: UUID, code: str) -> bool:
     """Verify code against pending TOTP secret, reject replay, and activate MFA."""
     with get_db_connection(_get_coord_db_url()) as conn:
@@ -674,6 +783,7 @@ def confirm_totp_enrollment(operator_id: UUID, code: str) -> bool:
                     pending_totp_secret = NULL,
                     pending_totp_expires_at = NULL,
                     totp_enabled = TRUE,
+                    totp_step_offset = 0,
                     last_totp_step = %s,
                     mfa_failed_attempts = 0,
                     mfa_locked_until = NULL,

@@ -42,6 +42,20 @@ class OperatorMfaVerifyRequest(BaseModel):
     code: str = Field(..., min_length=6, max_length=6, description="6-digit TOTP code")
 
 
+class OperatorMfaResyncRequest(BaseModel):
+    """Two consecutive codes from an authenticator whose clock has drifted."""
+
+    temp_token: str = Field(..., description="Short-lived token received from initial login")
+    code1: str = Field(..., min_length=6, max_length=6, description="Older of two consecutive 6-digit codes")
+    code2: str = Field(..., min_length=6, max_length=6, description="Newer of two consecutive 6-digit codes")
+
+
+class OperatorMfaResyncResponse(BaseModel):
+    status: str
+    offset_steps: int
+    offset_seconds: int
+
+
 class OperatorMfaConfirmRequest(BaseModel):
     """Confirm newly enrolled TOTP authenticator with a 6-digit code."""
 

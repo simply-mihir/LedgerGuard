@@ -369,7 +369,7 @@ The test suite validates accounting correctness, concurrency safety, failure rec
 
 ### Recorded Repository Baseline (Verified November 2026)
 
-- **Pytest Suite:** 504 passing tests plus 2 opt-in container fault tests (`uv run pytest -ra -W error`)
+- **Pytest Suite:** 511 passing tests plus 2 opt-in container fault tests (`uv run pytest -ra -W error`)
 - **Linting:** Zero Ruff linter defects (`uv run ruff check .`)
 - **Type Checking:** Zero Mypy type violations across 76 source files (`uv run mypy src`)
 - **Frontend Unit Suite:** 48 passing tests across 19 suites (`npm test` in `apps/console`)
@@ -468,6 +468,7 @@ cd apps/console && npm run build && cd ../..
 | [`tests/test_query_stats.py`](tests/test_query_stats.py) | 4 | `pg_stat_statements` is preloaded on all three databases and attributes calls and time to a marked statement; ordering is allowlisted. |
 | [`tests/test_outbox_notify.py`](tests/test_outbox_notify.py) | 3 | A committed outbox event wakes a LISTEN-ing waiter in under a second; a rolled-back one never does; idle waits time out so callers can poll. |
 | [`tests/test_pitr.py`](tests/test_pitr.py) | 1 | Base backup + archived WAL recover a dropped `journal_lines` to a named restore point; later writes are excluded and the journal hash chain verifies. |
+| [`tests/test_totp_resync.py`](tests/test_totp_resync.py) | 7 | A phone whose clock is minutes off is rejected, resynced from two consecutive codes (bounded to +-10 min, replay-safe, counts toward the MFA lockout, needs the password step) and then accepted; re-enrolling resets the offset. |
 | [`tests/test_mfa_race.py`](tests/test_mfa_race.py) | 1 | Eight concurrent submissions of one valid TOTP code yield exactly one session (the operator row is locked for the whole verification). |
 | [`tests/test_integrity_constraints.py`](tests/test_integrity_constraints.py) | 5 | The databases themselves refuse malformed currencies, a refund total above the transfer amount and non-positive reversal amounts; constraints exist and are validated where data allowed. |
 | [`tests/test_cors.py`](tests/test_cors.py) | 6 | Preflight succeeds with credentials only for trusted origins; look-alike, `null` and scheme-mismatched origins get no allow-origin header; wildcard origins cannot be configured. |
@@ -477,7 +478,7 @@ cd apps/console && npm run build && cd ../..
 | [`tests/test_worker_daemon.py`](tests/test_worker_daemon.py) | 4 | The recovery worker sweeps on a timer, wakes on a committed outbox insert long before a 60 s poll, retries transient database failures but surfaces others, and forward-recovers a crashed cross-ledger transfer with exactly one debit. |
 | [`tests/test_wal_full.py`](tests/test_wal_full.py) | 2 | A full `pg_wal` volume fails writes with 53100, classified as infrastructure (503); the server stops and says why. After restart, recovery waits for space, then every acknowledged row is present, no batch is half applied and writes resume. |
 | [`tests/test_tracing.py`](tests/test_tracing.py) | 2 | End-to-end OpenTelemetry tracing and sensitive-data redaction. |
-| **Total** | **506** | **100% passing** (2 container fault tests are opt-in) |
+| **Total** | **513** | **100% passing** (2 container fault tests are opt-in) |
 
 ---
 
