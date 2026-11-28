@@ -1,11 +1,11 @@
 {
   "source": {
-    "git_sha": "c30823169c5b23dc6ec3c1dfdcee6eff855e8d21",
-    "git_tree": "0c4d0652b9ff57c46b93549b884a46fbe930190a",
+    "git_sha": "529ae71fe37d732c920115babe359b72ea07a28d",
+    "git_tree": "f10c0acba3e81e51ab855a18849ef26a169ef8f9",
     "working_tree_clean": true
   },
-  "transfers_checked": 1831,
-  "accepted": 1831,
+  "transfers_checked": 251,
+  "accepted": 251,
   "rejected": [],
   "unique_shapes": [
     {
@@ -18,7 +18,7 @@
         "DESTINATION_CONFIRMED",
         "TRANSFER_SETTLED"
       ],
-      "count": 1784
+      "count": 240
     },
     {
       "final_state": "CANCELLED",
@@ -27,7 +27,7 @@
         "DECISION_MADE:CANCEL",
         "DESTINATION_PREPARE_REJECTED"
       ],
-      "count": 30
+      "count": 6
     },
     {
       "final_state": "CANCELLED",
@@ -36,7 +36,7 @@
         "DECISION_MADE:CANCEL",
         "SOURCE_PREPARE_REJECTED"
       ],
-      "count": 16
+      "count": 4
     },
     {
       "final_state": "SETTLED",
@@ -53,6 +53,6 @@
   "single_edit_mutants": 260,
   "mutants_accepted_benign_marker_or_prefix": 59,
   "mutants_accepted_unexpected": 0,
-  "tlc_cross_checked": 44,
-  "tlc_agreement": 44
+  "tlc_cross_checked": null,
+  "tlc_agreement": null
 }
