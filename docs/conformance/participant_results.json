@@ -1,17 +1,17 @@
 {
   "source": {
-    "git_sha": "dc7fe2c6192a02b32464913eac2abebf7f48e32f",
-    "git_tree": "6111bbd30d2b95765391324ba4e76960e4b1c603",
+    "git_sha": "a19f75c8b8f560a957fe906a5b040590cae64fbd",
+    "git_tree": "36bbf72ae13f5ee00fa84d520d8d3db34c36d81a",
     "working_tree_clean": true
   },
-  "transfers_checked": 7751,
+  "transfers_checked": 251,
   "by_final_state": {
-    "SETTLED": 7567,
-    "CANCELLED": 184
+    "SETTLED": 241,
+    "CANCELLED": 10
   },
   "non_conforming": [],
   "orphan_participant_transfers": {
-    "ledger-1": 255,
-    "ledger-2": 181
+    "ledger-1": 7,
+    "ledger-2": 5
   }
 }
