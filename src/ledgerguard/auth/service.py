@@ -49,9 +49,16 @@ def _hash_token(raw_token: str) -> str:
 
 def _db_epoch(cur: Any) -> int:
     """Seconds since the epoch according to the database clock (the one clock every instance shares)."""
-    cur.execute("SELECT EXTRACT(EPOCH FROM clock_timestamp())::bigint AS e")
+    cur.execute("SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::bigint AS e")
     row = cur.fetchone()
     return int(row["e"] if isinstance(row, dict) else row[0])
+
+
+def database_epoch() -> int:
+    """Current database-clock epoch seconds (floored). TOTP steps are judged against this clock, so
+    anything that mints a code for the server to verify should read the same one."""
+    with get_db_connection(_get_coord_db_url()) as conn, conn.cursor(row_factory=dict_row) as cur:
+        return _db_epoch(cur)
 
 
 def _generate_mfa_temp_token(operator_id: UUID, now_epoch: int, ttl_seconds: int = 300) -> str:

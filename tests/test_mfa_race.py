@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
@@ -16,6 +15,7 @@ from ledgerguard.auth.service import (
     AuthenticationError,
     confirm_totp_enrollment,
     create_operator_account,
+    database_epoch,
     enroll_totp,
     verify_mfa_login,
 )
@@ -33,7 +33,7 @@ def _mfa_operator() -> dict[str, object]:
         username=f"mfarace_{uid}", email=f"mfarace_{uid}@ledgerguard.internal", password=pwd,
         role="ADMIN", enable_totp=True))
     secret, _, _ = enroll_totp(op.operator_id)
-    confirm_totp_enrollment(op.operator_id, get_totp_code(secret, t=int(time.time()) - 30))
+    confirm_totp_enrollment(op.operator_id, get_totp_code(secret, t=database_epoch() - 30))
     return {"op": op, "password": pwd, "secret": secret}
 
 
@@ -44,7 +44,7 @@ def _temp_token(m: dict[str, object]) -> str:
 
 def test_one_valid_code_submitted_concurrently_yields_exactly_one_session() -> None:
     m = _mfa_operator()
-    code = get_totp_code(str(m["secret"]))
+    code = get_totp_code(str(m["secret"]), t=database_epoch())
     tokens = [_temp_token(m) for _ in range(8)]  # eight pending logins, one stolen/shared code
 
     def attempt(tok: str) -> bool:

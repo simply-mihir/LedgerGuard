@@ -15,6 +15,7 @@ from ledgerguard.auth.service import (
     authenticate_operator,
     confirm_totp_enrollment,
     create_operator_account,
+    database_epoch,
     enroll_totp,
     validate_session,
     verify_mfa_login,
@@ -64,10 +65,10 @@ def test_totp_and_mfa_login_use_the_database_clock_whatever_the_process_clock_sa
         username=f"mfaskew_{uid}", email=f"mfaskew_{uid}@ledgerguard.internal", password=pwd,
         role="ADMIN", enable_totp=True))
     secret, _, _ = enroll_totp(op.operator_id)
-    confirm_totp_enrollment(op.operator_id, get_totp_code(secret, t=int(time.time()) - 30))
+    confirm_totp_enrollment(op.operator_id, get_totp_code(secret, t=database_epoch() - 30))
     real = time.time
     monkeypatch.setattr(time, "time", lambda: real() + 10 * YEAR)  # wildly wrong application clock
     resp, _, _ = authenticate_operator(op.username, pwd)
     assert resp.status == "MFA_REQUIRED" and resp.temp_token
-    result, raw, _ = verify_mfa_login(resp.temp_token, get_totp_code(secret, t=int(real())))
+    result, raw, _ = verify_mfa_login(resp.temp_token, get_totp_code(secret, t=database_epoch()))
     assert result.status == "SUCCESS" and raw
